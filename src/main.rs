@@ -24,7 +24,8 @@ use uuid::Uuid;
 use crate::models::{
     AssistantMessage, ChatChoice, ChatCompletionChunk, ChatCompletionRequest,
     ChatCompletionResponse, ChunkChoice, ChunkDelta, ErrorBody, ErrorResponse, ModelObject,
-    ModelsResponse,
+    ModelsResponse, ResponsesObject, ResponsesOutputContent, ResponsesOutputItem, ResponsesRequest,
+    ResponsesUsage,
 };
 use crate::opencode::{OpenCodeRunner, StreamItem};
 
@@ -117,6 +118,8 @@ async fn main() {
         .route("/models/{*id}", get(get_model))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/chat/completions", post(chat_completions))
+        .route("/v1/responses", post(responses))
+        .route("/responses", post(responses))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state);
@@ -413,6 +416,308 @@ fn async_stream_from_rx(
         }
 
         let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+    });
+
+    tokio_stream::wrappers::ReceiverStream::new(out_rx)
+}
+
+async fn responses(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ResponsesRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+
+    let messages = req.to_chat_messages();
+    if messages.is_empty() {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "input must not be empty",
+            "invalid_request_error",
+            None,
+        );
+    }
+
+    let response_id = format!("resp_{}", Uuid::new_v4().simple());
+    let message_id = format!("msg_{}", Uuid::new_v4().simple());
+    let created_at = unix_timestamp();
+    let model = req.model.clone();
+
+    if req.stream {
+        match state.runner.run_stream(&model, &messages).await {
+            Ok(rx) => {
+                let stream = build_responses_sse_stream(rx, response_id, message_id, created_at, model);
+                Sse::new(stream)
+                    .keep_alive(KeepAlive::default())
+                    .into_response()
+            }
+            Err(e) => {
+                error!(error = %e, "Failed to start opencode stream for /v1/responses");
+                openai_error(StatusCode::INTERNAL_SERVER_ERROR, e, "server_error", None)
+            }
+        }
+    } else {
+        match state.runner.run_complete(&model, &messages).await {
+            Ok(result) => {
+                let resp = ResponsesObject {
+                    id: response_id,
+                    object: "response",
+                    created_at,
+                    status: "completed",
+                    model,
+                    output: vec![ResponsesOutputItem {
+                        id: message_id,
+                        item_type: "message",
+                        status: "completed",
+                        role: "assistant",
+                        content: vec![ResponsesOutputContent {
+                            content_type: "output_text",
+                            text: result.content,
+                            annotations: vec![],
+                        }],
+                    }],
+                    usage: result.usage.into(),
+                    incomplete_details: None,
+                };
+                Json(resp).into_response()
+            }
+            Err(e) => {
+                error!(error = %e, "opencode run failed for /v1/responses");
+                openai_error(StatusCode::INTERNAL_SERVER_ERROR, e, "server_error", None)
+            }
+        }
+    }
+}
+
+fn build_responses_sse_stream(
+    mut rx: tokio::sync::mpsc::Receiver<StreamItem>,
+    response_id: String,
+    message_id: String,
+    created_at: i64,
+    model: String,
+) -> impl Stream<Item = Result<Event, Infallible>> {
+    let (tx, out_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
+
+    tokio::spawn(async move {
+        let mut seq: u64 = 0;
+        let mut next_seq = || {
+            let s = seq;
+            seq += 1;
+            s
+        };
+
+        let send_event = |tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+                          event_name: &'static str,
+                          payload: serde_json::Value| {
+            let tx = tx.clone();
+            async move {
+                tx.send(Ok(Event::default().event(event_name).data(payload.to_string())))
+                    .await
+                    .is_ok()
+            }
+        };
+
+        // 1. response.created
+        if !send_event(
+            &tx,
+            "response.created",
+            serde_json::json!({
+                "type": "response.created",
+                "sequence_number": next_seq(),
+                "response": {
+                    "id": response_id,
+                    "object": "response",
+                    "created_at": created_at,
+                    "status": "in_progress",
+                    "model": model,
+                    "output": []
+                }
+            }),
+        )
+        .await
+        {
+            return;
+        }
+
+        // 2. response.output_item.added
+        if !send_event(
+            &tx,
+            "response.output_item.added",
+            serde_json::json!({
+                "type": "response.output_item.added",
+                "sequence_number": next_seq(),
+                "output_index": 0,
+                "item": {
+                    "id": message_id,
+                    "type": "message",
+                    "status": "in_progress",
+                    "role": "assistant",
+                    "content": []
+                }
+            }),
+        )
+        .await
+        {
+            return;
+        }
+
+        // 3. response.content_part.added
+        if !send_event(
+            &tx,
+            "response.content_part.added",
+            serde_json::json!({
+                "type": "response.content_part.added",
+                "sequence_number": next_seq(),
+                "item_id": message_id,
+                "output_index": 0,
+                "content_index": 0,
+                "part": {
+                    "type": "output_text",
+                    "text": "",
+                    "annotations": []
+                }
+            }),
+        )
+        .await
+        {
+            return;
+        }
+
+        let mut full_text = String::new();
+        let mut final_usage = ResponsesUsage::default();
+        let mut finished = false;
+
+        while let Some(item) = rx.recv().await {
+            match item {
+                StreamItem::Text(delta) => {
+                    full_text.push_str(&delta);
+                    if !send_event(
+                        &tx,
+                        "response.output_text.delta",
+                        serde_json::json!({
+                            "type": "response.output_text.delta",
+                            "sequence_number": next_seq(),
+                            "item_id": message_id,
+                            "output_index": 0,
+                            "content_index": 0,
+                            "delta": delta
+                        }),
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                }
+                StreamItem::Finish { reason: _, usage } => {
+                    final_usage = usage.into();
+                    finished = true;
+                    break;
+                }
+                StreamItem::Error(err) => {
+                    let _ = send_event(
+                        &tx,
+                        "error",
+                        serde_json::json!({
+                            "type": "error",
+                            "sequence_number": next_seq(),
+                            "code": "server_error",
+                            "message": err,
+                            "param": null
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+
+        if !finished && full_text.is_empty() {
+            // Stream ended without Finish or text; still emit completion cleanly.
+        }
+
+        // 4. response.output_text.done
+        let _ = send_event(
+            &tx,
+            "response.output_text.done",
+            serde_json::json!({
+                "type": "response.output_text.done",
+                "sequence_number": next_seq(),
+                "item_id": message_id,
+                "output_index": 0,
+                "content_index": 0,
+                "text": full_text
+            }),
+        )
+        .await;
+
+        // 5. response.content_part.done
+        let _ = send_event(
+            &tx,
+            "response.content_part.done",
+            serde_json::json!({
+                "type": "response.content_part.done",
+                "sequence_number": next_seq(),
+                "item_id": message_id,
+                "output_index": 0,
+                "content_index": 0,
+                "part": {
+                    "type": "output_text",
+                    "text": full_text,
+                    "annotations": []
+                }
+            }),
+        )
+        .await;
+
+        let completed_item = serde_json::json!({
+            "id": message_id,
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "output_text",
+                    "text": full_text,
+                    "annotations": []
+                }
+            ]
+        });
+
+        // 6. response.output_item.done
+        let _ = send_event(
+            &tx,
+            "response.output_item.done",
+            serde_json::json!({
+                "type": "response.output_item.done",
+                "sequence_number": next_seq(),
+                "output_index": 0,
+                "item": completed_item
+            }),
+        )
+        .await;
+
+        // 7. response.completed
+        let _ = send_event(
+            &tx,
+            "response.completed",
+            serde_json::json!({
+                "type": "response.completed",
+                "sequence_number": next_seq(),
+                "response": {
+                    "id": response_id,
+                    "object": "response",
+                    "created_at": created_at,
+                    "status": "completed",
+                    "model": model,
+                    "output": [completed_item],
+                    "usage": final_usage,
+                    "incomplete_details": null
+                }
+            }),
+        )
+        .await;
     });
 
     tokio_stream::wrappers::ReceiverStream::new(out_rx)
